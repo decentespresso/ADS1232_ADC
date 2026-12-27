@@ -20,13 +20,6 @@ ADS1232_ADC::ADS1232_ADC(uint8_t dout, uint8_t sck, uint8_t pdwn, uint8_t a0,
     _ignHigh = ignHigh;
     _ignLow = ignLow;
     _samplesInUse = _maxSamples;
-    _validSamples = 0;
-
-    // Initialize the buffer with zeros
-    for (int i = 0; i < ADS1232_BUFFER_SIZE; i++) {
-        _dataBuffer[i] = 0;
-    }
-    _bufferIdx = 0;
 
     // Create the mutex for thread safety
     _mutex = xSemaphoreCreateMutex();
@@ -45,22 +38,37 @@ bool ADS1232_ADC::_ensureMutex() {
     return _mutex != NULL && _ioMutex != NULL;
 }
 
-void ADS1232_ADC::_resetSampleStateLocked(bool resetTareOffset) {
-    for (int i = 0; i < ADS1232_BUFFER_SIZE; i++) {
-        _dataBuffer[i] = 0;
-    }
+// Only the populated prefix is read until the ring is full. A discontinuity
+// restarts the window, not a pending request for a full, fresh tare.
+void ADS1232_ADC::_clearWindowLocked() {
     _bufferIdx = 0;
     _validSamples = 0;
+    _average = 0.0f;
+    _averageDirty = false;
+    _lastConvMicros = 0;
+    _conversionTimeMicros = 0;
+}
+
+void ADS1232_ADC::_resetSampleStateLocked(bool resetTareOffset) {
+    _clearWindowLocked();
     _tareComplete = false;
     _tareFreshPending = false;
-    _tareFreshSamplesNeeded = 0;
-    _lastDataOutOfRange = false;
     if (resetTareOffset) {
         _tareOffset = 0;
     }
 }
 
+void ADS1232_ADC::_restartSignalLocked() {
+    _resetSampleStateLocked(false);
+    _lastSignalMillis = millis();
+    _signalTimeoutFlag = false;
+    _lastDataOutOfRange = false;
+    _frameError = false;
+}
+
 float ADS1232_ADC::_filteredAverageLocked() {
+    if (!_averageDirty) return _average;
+
     int64_t sum = 0;
     long high = LONG_MIN;
     long low = LONG_MAX;
@@ -82,52 +90,45 @@ float ADS1232_ADC::_filteredAverageLocked() {
         count--;
     }
 
-    return count > 0 ? (float)sum / count : 0.0f;
+    _average = count > 0 ? (float)sum / (float)count : 0.0f;
+    _averageDirty = false;
+    return _average;
 }
 
 void ADS1232_ADC::_commitFreshTareIfReadyLocked() {
-    if (!_tareFreshPending || _validSamples < _tareFreshSamplesNeeded) return;
+    if (!_tareFreshPending || _validSamples < _samplesInUse) return;
 
     _tareOffset = _filteredAverageLocked();
     _tareFreshPending = false;
-    _tareFreshSamplesNeeded = 0;
     _tareComplete = true;
 }
 
+bool ADS1232_ADC::_signalStaleLocked() {
+    return _signalTimeoutFlag || millis() - _lastSignalMillis > _signalTimeoutMs;
+}
+
+void ADS1232_ADC::_markTimeout(bool cancelFreshTare) {
+    if (_mutex == NULL || xSemaphoreTake(_mutex, (TickType_t)10) != pdTRUE) return;
+    _signalTimeoutFlag = true;
+    if (cancelFreshTare) {
+        _tareFreshPending = false;
+        _tareComplete = false;
+    }
+    xSemaphoreGive(_mutex);
+}
+
 unsigned long ADS1232_ADC::_refreshTimeoutForCount(int targetCount) {
-    unsigned long conversionTimeMs = ADS1232_DEFAULT_CONVERSION_MS;
-
-    if (_mutex != NULL && xSemaphoreTake(_mutex, (TickType_t)10) == pdTRUE) {
-        if (_conversionTimeMicros > 0) {
-            conversionTimeMs = (_conversionTimeMicros + 999) / 1000;
-        }
-        xSemaphoreGive(_mutex);
-    }
-
-    if (conversionTimeMs < 1) {
-        conversionTimeMs = 1;
-    }
-
-    unsigned long samplesToWaitFor = targetCount > 0 ? (unsigned long)targetCount : 1;
-    return ((samplesToWaitFor + 2) * conversionTimeMs) + ADS1232_REFRESH_TIMEOUT_MARGIN_MS;
+    // The SPEED pin is not wired to the driver. Budget for 10 SPS; the last
+    // poll interval includes scheduler delays and can be arbitrarily short.
+    const unsigned long count = targetCount > 0 ? (unsigned long)targetCount : 1;
+    return (count + 2) * ADS1232_DEFAULT_CONVERSION_MS + ADS1232_REFRESH_TIMEOUT_MARGIN_MS;
 }
 
 // ---------------------------------------------------------------------------
 // Lifecycle: begin()
 // ---------------------------------------------------------------------------
 void ADS1232_ADC::begin() {
-    if (!_ensureMutex()) return;
-
-    pinMode(_dout, INPUT);
-    pinMode(_sck, OUTPUT);
-    pinMode(_pdwn, OUTPUT);
-
-    if (_a0 != 255) {
-        pinMode(_a0, OUTPUT);
-    }
-
-    powerUp();
-    setGain(128);
+    begin(128);
 }
 
 void ADS1232_ADC::begin(uint8_t gain) {
@@ -162,7 +163,9 @@ void ADS1232_ADC::beginTask(uint32_t intervalMs) {
     }
 
     _taskIntervalMs = intervalMs < ADS1232_MIN_TASK_INTERVAL_MS ? ADS1232_MIN_TASK_INTERVAL_MS : intervalMs;
-    _lastDoutLowMillis = millis();
+    if (xSemaphoreTake(_mutex, (TickType_t)10) != pdTRUE) return;
+    if (!_validSamples) _lastSignalMillis = millis();
+    xSemaphoreGive(_mutex);
     _taskStopped = xSemaphoreCreateBinary();
     if (_taskStopped == NULL) return;
 
@@ -249,26 +252,14 @@ void ADS1232_ADC::start(unsigned long t, bool dotare) {
 // ---------------------------------------------------------------------------
 // Internal: _samplingTask() - The FreeRTOS background task
 // ---------------------------------------------------------------------------
-void ADS1232_ADC::_samplingTask(void* pvParameters) {
+void ADS1232_ADC::_samplingTask(void*) {
     TickType_t delayTicks = pdMS_TO_TICKS(_taskIntervalMs);
-    if (delayTicks < 1) {
-        delayTicks = 1;
-    }
+    if (delayTicks < 1) delayTicks = 1;
 
     while (_taskRunning) {
         ulTaskNotifyTake(pdTRUE, delayTicks);
         if (!_taskRunning) break;
-
-        // Check if DOUT is LOW (data ready)
-        if (digitalRead(_dout) == LOW && _readADCRaw()) {
-            _lastDoutLowMillis = millis();
-            _signalTimeoutFlag = false;
-        } else {
-            // Signal timeout check - ADC hasn't produced a result
-            if (millis() - _lastDoutLowMillis > _signalTimeoutMs) {
-                _signalTimeoutFlag = true;
-            }
-        }
+        _readADCRaw();
     }
 
     if (_taskStopped != NULL) {
@@ -277,118 +268,123 @@ void ADS1232_ADC::_samplingTask(void* pvParameters) {
     vTaskSuspend(NULL);
 }
 
-// ---------------------------------------------------------------------------
-// Internal: _readADCRaw() - Bit-banging ADC read
-// ---------------------------------------------------------------------------
-bool ADS1232_ADC::_readADCRaw() {
-    if (_ioMutex == NULL || xSemaphoreTake(_ioMutex, (TickType_t)10) != pdTRUE) return false;
-
-    // Measure the interval since the previous conversion — this is the true
-    // sample period (DOUT-ready to DOUT-ready), which getSPS()/getConversionTime()
-    // report. Timing the read loop itself would only yield the bit-bang duration
-    // (~90us → a meaningless ~11kHz), not the ADS1232's actual data rate.
-    unsigned long now = micros();
-    if (_lastConvMicros != 0) {
-        _conversionTimeMicros = now - _lastConvMicros;
+ADS1232_ADC::ReadResult ADS1232_ADC::_readADCRaw() {
+    const bool ready = digitalRead(_dout) == LOW;
+    if (!ready || _ioMutex == NULL || xSemaphoreTake(_ioMutex, (TickType_t)10) != pdTRUE) {
+        // Only a failed poll indicates signal loss. OpenScale deliberately
+        // pauses polling before reading its last good wake-on-weight baseline.
+        if (_mutex != NULL && xSemaphoreTake(_mutex, 0) == pdTRUE) {
+            _signalTimeoutFlag = _signalStaleLocked();
+            xSemaphoreGive(_mutex);
+        }
+        return ready ? ReadResult::Failed : ReadResult::Pending;
     }
-    _lastConvMicros = now;
+
+    // Another reader or a power/channel transition can consume readiness.
+    if (!_powered || digitalRead(_dout) != LOW) {
+        xSemaphoreGive(_ioMutex);
+        return ReadResult::Pending;
+    }
 
     unsigned long data = 0;
-    uint8_t dout;
-
     for (uint8_t i = 0; i < 25; i++) {
         digitalWrite(_sck, HIGH);
         delayMicroseconds(1);
         digitalWrite(_sck, LOW);
-
-        if (i < 24) {
-            dout = digitalRead(_dout);
-            data = (data << 1) | dout;
-        }
+        if (i < 24) data = (data << 1) | (digitalRead(_dout) == HIGH);
     }
 
-    bool dataOutOfRange = (data == 0x7FFFFF || data == 0x800000);
-    int32_t signedData = (data & 0x800000UL) ? (int32_t)(data | 0xFF000000UL) : (int32_t)data;
-
-    // Update the data buffer with the new value
-    _updateBuffer((long)signedData, dataOutOfRange);
+    // TI SBAS350H, Fig. 7-10: clock 25 forces DOUT high even for code
+    // zero. Never issue another clock to check it: 26 starts calibration.
+    const bool frameError = digitalRead(_dout) != HIGH;
+    const bool dataOutOfRange = (data == 0x7FFFFF || data == 0x800000);
+    const int32_t signedData = (data & 0x800000UL) ? (int32_t)(data | 0xFF000000UL) : (int32_t)data;
+    const ReadResult result = _updateBuffer((long)signedData, dataOutOfRange, frameError);
     xSemaphoreGive(_ioMutex);
-    return true;
-}
-
-// ---------------------------------------------------------------------------
-// Internal: _updateBuffer() - Updates ring buffer, fires debug callback
-// ---------------------------------------------------------------------------
-void ADS1232_ADC::_updateBuffer(long newValue, bool dataOutOfRange) {
-    DebugCallback callback = nullptr;
-
-    if (_mutex != NULL) {
-        if (xSemaphoreTake(_mutex, (TickType_t)10) == pdTRUE) {
-            // Apply reverse if enabled
-            if (_reverseVal) {
-                newValue = -newValue;
-            }
-
-            _dataBuffer[_bufferIdx] = newValue;
-            _bufferIdx = (_bufferIdx + 1) % _samplesInUse;
-            if (_validSamples < _samplesInUse) _validSamples++;
-            _lastRawValue = newValue;
-            _conversionSequence++;
-            _lastConversionTimestamp = millis();
-            _lastDataOutOfRange = dataOutOfRange;
-            _commitFreshTareIfReadyLocked();
-
-            // Capture debug snapshot under mutex, fire callback after release
-            if (_debugEnabled && _debugCallback != nullptr) {
-                callback = _debugCallback;
-            }
-
-            xSemaphoreGive(_mutex);
-        }
-    }
-
-    // Fire callback outside mutex — callback may call getData() safely
-    if (callback != nullptr) {
-        ADS1232DebugInfo info = getDebugInfo();
-        callback(info);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Thread-Safe: getData() - Returns smoothed weight
-// ---------------------------------------------------------------------------
-float ADS1232_ADC::getData() {
-    if (_mutex == NULL) return 0.0f;
-
-    float result = 0.0f;
-
-    if (xSemaphoreTake(_mutex, (TickType_t)10) == pdTRUE) {
-        if (_validSamples > 0) {
-            result = _filteredAverageLocked() - _tareOffset;
-            result *= _calFactorRecip;
-        }
-
-        xSemaphoreGive(_mutex);
-    }
-
     return result;
+}
+
+ADS1232_ADC::ReadResult ADS1232_ADC::_updateBuffer(long newValue, bool dataOutOfRange, bool frameError) {
+    if (_mutex == NULL || xSemaphoreTake(_mutex, (TickType_t)10) != pdTRUE) {
+        return ReadResult::Failed;
+    }
+
+    if (_reverseVal) newValue = -newValue;
+    _frameError = frameError;
+    _lastDataOutOfRange = !frameError && dataOutOfRange;
+    if (!frameError) _lastRawValue = newValue;
+    if (frameError || dataOutOfRange) {
+        _signalTimeoutFlag = _signalStaleLocked();
+        _clearWindowLocked();
+        xSemaphoreGive(_mutex);
+        return frameError ? ReadResult::Failed : ReadResult::Clipped;
+    }
+
+    if (_signalStaleLocked()) _clearWindowLocked();
+    const unsigned long now = micros();
+    if (_validSamples > 0) _conversionTimeMicros = now - _lastConvMicros;
+    _lastConvMicros = now;
+    _lastConversionTimestamp = millis();
+    _lastSignalMillis = _lastConversionTimestamp;
+    _signalTimeoutFlag = false;
+    _conversionSequence++;
+    _dataBuffer[_bufferIdx] = newValue;
+    _bufferIdx = (_bufferIdx + 1) % _samplesInUse;
+    if (_validSamples < _samplesInUse) _validSamples++;
+    _averageDirty = true;
+    _commitFreshTareIfReadyLocked();
+
+    const ReadResult result = _validSamples == _samplesInUse ? ReadResult::Full : ReadResult::Partial;
+    const DebugCallback callback = _debugEnabled ? _debugCallback : nullptr;
+    ADS1232DebugInfo info = {};
+    if (callback != nullptr) info = _captureDebugInfoLocked();
+    xSemaphoreGive(_mutex);
+
+    if (callback != nullptr) callback(info);
+    return result;
+}
+
+float ADS1232_ADC::_weightLocked() {
+    return (_filteredAverageLocked() - _tareOffset) * _calFactorRecip;
+}
+
+float ADS1232_ADC::getData() {
+    if (_mutex == NULL || xSemaphoreTake(_mutex, (TickType_t)10) != pdTRUE) return NAN;
+
+    float result = NAN;
+    if (!_lastDataOutOfRange && !_frameError && !_signalStaleLocked()) {
+        result = _validSamples > 0 ? _weightLocked() : 0.0f;
+    }
+    xSemaphoreGive(_mutex);
+    return result;
+}
+
+bool ADS1232_ADC::getReading(float& weight, ADS1232DebugInfo& info) {
+    weight = NAN;
+    if (_mutex == NULL || xSemaphoreTake(_mutex, (TickType_t)10) != pdTRUE) {
+        info = {};
+        info.signalTimeout = true;
+        return false;
+    }
+
+    info = _captureDebugInfoLocked();
+    if (info.validSamples > 0 && !_signalStaleLocked()) weight = _weightLocked();
+    xSemaphoreGive(_mutex);
+    return isfinite(weight);
 }
 
 // ---------------------------------------------------------------------------
 // Thread-Safe: tare() - Blocking tare
 // ---------------------------------------------------------------------------
 void ADS1232_ADC::tare() {
-    tareNoDelay();
-
-    // Wait for tare to complete (non-blocking wait)
-    // tareNoDelay is instant — captures current buffer average.
-    uint32_t timeout = millis() + 2000; // 2 second timeout guard
-    while (!getTareStatus()) {
-        if (millis() > timeout) {
-            _signalTimeoutFlag = true;
-            break;
+    const unsigned long startedAt = millis();
+    while (!_tryTare(false)) {
+        if (millis() - startedAt >= 2000) {
+            _markTimeout(false);
+            return;
         }
-        delay(10);
+        if (!_taskRunning) update();
+        delay(1);
     }
 }
 
@@ -396,37 +392,35 @@ void ADS1232_ADC::tare() {
 // tareNoDelay() - Non-blocking tare (captures current average as offset)
 // ---------------------------------------------------------------------------
 void ADS1232_ADC::tareNoDelay() {
-    if (_mutex == NULL) return;
+    _tryTare(true);
+}
 
-    if (xSemaphoreTake(_mutex, (TickType_t)10) == pdTRUE) {
-        if (_validSamples > 0) {
-            _tareOffset = _filteredAverageLocked();
-            _tareComplete = true;
-        }
+bool ADS1232_ADC::_tryTare(bool notify) {
+    if (_mutex == NULL || xSemaphoreTake(_mutex, (TickType_t)10) != pdTRUE) return false;
 
-        xSemaphoreGive(_mutex);
+    const bool ready = _validSamples > 0 && !_signalStaleLocked();
+    _tareComplete = ready && notify;
+    if (ready) {
+        _tareOffset = _filteredAverageLocked();
+        _tareFreshPending = false;
     }
+    xSemaphoreGive(_mutex);
+    return ready;
 }
 
 void ADS1232_ADC::tareFresh() {
-    tareFreshNoDelay();
+    const int count = _startFreshTare();
+    if (!count) return;
 
-    unsigned long startedAt = millis();
-    unsigned long timeoutMs = _refreshTimeoutForCount(getSamplesInUse());
+    const unsigned long startedAt = millis();
+    const unsigned long timeoutMs = _refreshTimeoutForCount(count);
     while (!getTareStatus()) {
+        if (millis() - startedAt > timeoutMs) {
+            _markTimeout(true);
+            return;
+        }
         if (!_taskRunning) {
             update();
-        }
-        if (millis() - startedAt > timeoutMs) {
-            if (_mutex != NULL && xSemaphoreTake(_mutex, (TickType_t)10) == pdTRUE) {
-                _tareFreshPending = false;
-                _tareFreshSamplesNeeded = 0;
-                _signalTimeoutFlag = true;
-                xSemaphoreGive(_mutex);
-            } else {
-                _signalTimeoutFlag = true;
-            }
-            break;
         }
         delay(10);
         yield();
@@ -434,14 +428,19 @@ void ADS1232_ADC::tareFresh() {
 }
 
 void ADS1232_ADC::tareFreshNoDelay() {
-    if (_mutex == NULL) return;
+    _startFreshTare();
+}
 
-    if (xSemaphoreTake(_mutex, (TickType_t)10) == pdTRUE) {
-        _resetSampleStateLocked(false);
-        _tareFreshPending = true;
-        _tareFreshSamplesNeeded = _samplesInUse > 0 ? _samplesInUse : 1;
-        xSemaphoreGive(_mutex);
+int ADS1232_ADC::_startFreshTare() {
+    if (_mutex == NULL || xSemaphoreTake(_mutex, (TickType_t)10) != pdTRUE) {
+        _markTimeout(true);
+        return 0;
     }
+    _resetSampleStateLocked(false);
+    _tareFreshPending = true;
+    const int count = _samplesInUse;
+    xSemaphoreGive(_mutex);
+    return count;
 }
 
 // ---------------------------------------------------------------------------
@@ -469,24 +468,23 @@ void ADS1232_ADC::setGain(uint8_t) {}
 // ---------------------------------------------------------------------------
 // setCalFactor() & getCalFactor()
 // ---------------------------------------------------------------------------
-void ADS1232_ADC::setCalFactor(float cal) {
-    if (!isfinite(cal) || fabsf(cal) < ADS1232_MIN_CALIBRATION_VALUE) {
-        return;
-    }
+void ADS1232_ADC::_applyCalFactor(float cal) {
+    if (!isfinite(cal) || fabsf(cal) < ADS1232_MIN_CALIBRATION_VALUE) return;
+    _calFactor = cal;
+    _calFactorRecip = 1.0f / cal;
+}
 
+void ADS1232_ADC::setCalFactor(float cal) {
     if (_mutex != NULL && xSemaphoreTake(_mutex, (TickType_t)10) == pdTRUE) {
-        _calFactor = cal;
-        _calFactorRecip = 1.0f / cal;
+        _applyCalFactor(cal);
         xSemaphoreGive(_mutex);
-    } else {
-        // No mutex yet (called before begin), just set directly
-        _calFactor = cal;
-        _calFactorRecip = 1.0f / cal;
+    } else if (_mutex == NULL) {
+        _applyCalFactor(cal);
     }
 }
 
 float ADS1232_ADC::getCalFactor() {
-    float result = _calFactor;
+    float result = _mutex == NULL ? _calFactor : NAN;
 
     if (_mutex != NULL && xSemaphoreTake(_mutex, (TickType_t)10) == pdTRUE) {
         result = _calFactor;
@@ -506,6 +504,7 @@ void ADS1232_ADC::powerDown() {
     digitalWrite(_pdwn, LOW);
     delayMicroseconds(1);
     digitalWrite(_sck, HIGH);
+    _powered = false;
 
     xSemaphoreGive(_ioMutex);
 }
@@ -513,6 +512,10 @@ void ADS1232_ADC::powerDown() {
 void ADS1232_ADC::powerUp() {
     if (!_ensureMutex()) return;
     if (_ioMutex == NULL || xSemaphoreTake(_ioMutex, (TickType_t)10) != pdTRUE) return;
+    if (xSemaphoreTake(_mutex, (TickType_t)10) != pdTRUE) {
+        xSemaphoreGive(_ioMutex);
+        return;
+    }
 
     digitalWrite(_sck, LOW);
     digitalWrite(_pdwn, LOW);
@@ -523,14 +526,9 @@ void ADS1232_ADC::powerUp() {
     delayMicroseconds(26);
     digitalWrite(_pdwn, HIGH);
 
-    if (_mutex != NULL && xSemaphoreTake(_mutex, (TickType_t)10) == pdTRUE) {
-        _lastConvMicros = 0;
-        _lastDoutLowMillis = millis();
-        _signalTimeoutFlag = false;
-        _resetSampleStateLocked(false);
-        xSemaphoreGive(_mutex);
-    }
-
+    _powered = true;
+    _restartSignalLocked();
+    xSemaphoreGive(_mutex);
     xSemaphoreGive(_ioMutex);
 }
 
@@ -548,10 +546,7 @@ void ADS1232_ADC::setChannelInUse(int channel) {
     }
 
     digitalWrite(_a0, channel ? HIGH : LOW);
-    _resetSampleStateLocked(false);
-    _lastConvMicros = 0;
-    _lastDoutLowMillis = millis();
-    _signalTimeoutFlag = false;
+    _restartSignalLocked();
 
     xSemaphoreGive(_mutex);
     xSemaphoreGive(_ioMutex);
@@ -581,7 +576,7 @@ void ADS1232_ADC::setSamplesInUse(int samples) {
 }
 
 int ADS1232_ADC::getSamplesInUse() {
-    int result = _samplesInUse;
+    int result = _mutex == NULL ? _samplesInUse : 0;
 
     if (_mutex != NULL && xSemaphoreTake(_mutex, (TickType_t)10) == pdTRUE) {
         result = _samplesInUse;
@@ -592,58 +587,46 @@ int ADS1232_ADC::getSamplesInUse() {
 }
 
 uint8_t ADS1232_ADC::update() {
-    // Background task handles reads — don't bit-bang concurrently
     if (_taskRunning) return 0;
-
-    if (digitalRead(_dout) == LOW && _readADCRaw()) {
-        _lastDoutLowMillis = millis();
-        _signalTimeoutFlag = false;
-        return 1; // Data was read
-    }
-    if (millis() - _lastDoutLowMillis > _signalTimeoutMs) {
-        _signalTimeoutFlag = true;
-    }
-    return 0; // No data available
+    const ReadResult result = _readADCRaw();
+    // OpenScale checks the range flag on a completed frame to stop the
+    // grinder immediately. Never present the clipped code as a weight.
+    if (result == ReadResult::Clipped) return 2;
+    return result == ReadResult::Partial || result == ReadResult::Full;
 }
 
 bool ADS1232_ADC::refreshDataSet() {
-    // Background task handles reads - don't bit-bang concurrently
     if (_taskRunning) return false;
+    if (_mutex == NULL || xSemaphoreTake(_mutex, (TickType_t)10) != pdTRUE) return false;
 
-    int targetCount = 0;
-    if (_mutex != NULL && xSemaphoreTake(_mutex, (TickType_t)10) == pdTRUE) {
-        targetCount = _samplesInUse;
-        xSemaphoreGive(_mutex);
-    } else {
-        return false;
-    }
+    const int targetCount = _samplesInUse;
+    _clearWindowLocked();
+    xSemaphoreGive(_mutex);
 
-    int currentCount = 0;
-    unsigned long startedAt = millis();
-    unsigned long timeoutMs = _refreshTimeoutForCount(targetCount);
-
-    while (currentCount < targetCount) {
-        if (millis() - startedAt > timeoutMs) return false;
-        if (digitalRead(_dout) == LOW && _readADCRaw()) {
-            _lastDoutLowMillis = millis();
-            _signalTimeoutFlag = false;
-            currentCount++;
-        }
+    const unsigned long startedAt = millis();
+    const unsigned long timeoutMs = _refreshTimeoutForCount(targetCount);
+    while (millis() - startedAt <= timeoutMs) {
+        const ReadResult result = _readADCRaw();
+        if (result == ReadResult::Full) return true;
+        if (result == ReadResult::Clipped || result == ReadResult::Failed) return false;
         delay(1);
     }
-    return true;
+    _markTimeout(false);
+    return false;
 }
 
 float ADS1232_ADC::getNewCalibration(float known_mass) {
-    float currentValue = getData();
-    float calFactor = getCalFactor();
-    if (known_mass <= 0.0f || !isfinite(known_mass)) return calFactor;
-    if (fabsf(currentValue) < ADS1232_MIN_CALIBRATION_VALUE) return calFactor;
+    if (_mutex == NULL || xSemaphoreTake(_mutex, (TickType_t)10) != pdTRUE) return NAN;
 
-    float newCalFactor = (currentValue * calFactor) / known_mass;
-    if (!isfinite(newCalFactor) || fabsf(newCalFactor) < ADS1232_MIN_CALIBRATION_VALUE) return calFactor;
-    setCalFactor(newCalFactor);
-    return newCalFactor;
+    if (_validSamples > 0 && !_signalStaleLocked() && isfinite(known_mass) && known_mass > 0.0f) {
+        const float counts = _filteredAverageLocked() - _tareOffset;
+        if (fabsf(counts * _calFactorRecip) >= ADS1232_MIN_CALIBRATION_VALUE) {
+            _applyCalFactor(counts / known_mass);
+        }
+    }
+    const float result = _calFactor;
+    xSemaphoreGive(_mutex);
+    return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -654,7 +637,7 @@ void ADS1232_ADC::setDebugCallback(DebugCallback callback) {
     if (_mutex != NULL && xSemaphoreTake(_mutex, (TickType_t)10) == pdTRUE) {
         _debugCallback = callback;
         xSemaphoreGive(_mutex);
-    } else {
+    } else if (_mutex == NULL) {
         _debugCallback = callback;
     }
 }
@@ -663,13 +646,13 @@ void ADS1232_ADC::setDebugEnabled(bool enabled) {
     if (_mutex != NULL && xSemaphoreTake(_mutex, (TickType_t)10) == pdTRUE) {
         _debugEnabled = enabled;
         xSemaphoreGive(_mutex);
-    } else {
+    } else if (_mutex == NULL) {
         _debugEnabled = enabled;
     }
 }
 
 bool ADS1232_ADC::getDebugEnabled() {
-    bool result = _debugEnabled;
+    bool result = _mutex == NULL && _debugEnabled;
 
     if (_mutex != NULL && xSemaphoreTake(_mutex, (TickType_t)10) == pdTRUE) {
         result = _debugEnabled;
@@ -681,12 +664,8 @@ bool ADS1232_ADC::getDebugEnabled() {
 
 ADS1232DebugInfo ADS1232_ADC::getDebugInfo() {
     ADS1232DebugInfo info = {};
-
-    if (_mutex != NULL && xSemaphoreTake(_mutex, (TickType_t)10) == pdTRUE) {
-        info = _captureDebugInfoLocked();
-        xSemaphoreGive(_mutex);
-    }
-
+    float weight;
+    getReading(weight, info);
     return info;
 }
 
@@ -704,6 +683,7 @@ ADS1232DebugInfo ADS1232_ADC::_captureDebugInfoLocked() {
     info.samplesInUse = _samplesInUse;
     info.validSamples = _validSamples;
     info.signalTimeout = _signalTimeoutFlag;
+    info.frameError = _frameError;
 
     if (_validSamples > 0) {
         info.smoothedValue = (long)_filteredAverageLocked();
@@ -718,13 +698,13 @@ void ADS1232_ADC::setSignalTimeoutMs(uint32_t ms) {
     if (_mutex != NULL && xSemaphoreTake(_mutex, (TickType_t)10) == pdTRUE) {
         _signalTimeoutMs = ms;
         xSemaphoreGive(_mutex);
-    } else {
+    } else if (_mutex == NULL) {
         _signalTimeoutMs = ms;
     }
 }
 
 bool ADS1232_ADC::getSignalTimeoutFlag() {
-    bool result = _signalTimeoutFlag;
+    bool result = true;
 
     if (_mutex != NULL && xSemaphoreTake(_mutex, (TickType_t)10) == pdTRUE) {
         result = _signalTimeoutFlag;
@@ -739,7 +719,7 @@ bool ADS1232_ADC::getSignalTimeoutFlag() {
 // ---------------------------------------------------------------------------
 
 float ADS1232_ADC::getConversionTime() {
-    unsigned long conversionTimeMicros = _conversionTimeMicros;
+    unsigned long conversionTimeMicros = 0;
 
     if (_mutex != NULL && xSemaphoreTake(_mutex, (TickType_t)10) == pdTRUE) {
         conversionTimeMicros = _conversionTimeMicros;
@@ -750,7 +730,7 @@ float ADS1232_ADC::getConversionTime() {
 }
 
 float ADS1232_ADC::getSPS() {
-    unsigned long conversionTimeMicros = _conversionTimeMicros;
+    unsigned long conversionTimeMicros = 0;
 
     if (_mutex != NULL && xSemaphoreTake(_mutex, (TickType_t)10) == pdTRUE) {
         conversionTimeMicros = _conversionTimeMicros;
@@ -785,7 +765,7 @@ void ADS1232_ADC::setTareOffset(long newoffset) {
     if (_mutex != NULL && xSemaphoreTake(_mutex, (TickType_t)10) == pdTRUE) {
         _tareOffset = (float)newoffset;
         xSemaphoreGive(_mutex);
-    } else {
+    } else if (_mutex == NULL) {
         _tareOffset = (float)newoffset;
     }
 }

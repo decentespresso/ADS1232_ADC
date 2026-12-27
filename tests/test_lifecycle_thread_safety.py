@@ -39,7 +39,8 @@ class LifecycleThreadSafetyTests(unittest.TestCase):
         body = normalized(method_body("_ensureMutex"))
 
         self.assertIn("bool _ensureMutex();", header)
-        self.assertIn("if (!_ensureMutex()) return;", normalized(method_body("begin")))
+        self.assertIn("begin(128);", method_body("begin"))
+        self.assertIn("begin(uint8_t gain) { if (!_ensureMutex()) return;", normalized(SOURCE.read_text(encoding="utf-8")))
         self.assertIn("if (!_ensureMutex()) return;", normalized(method_body("beginTask")))
         self.assertIn("_mutex = xSemaphoreCreateMutex();", body)
         self.assertIn("_ioMutex = xSemaphoreCreateMutex();", body)
@@ -85,24 +86,23 @@ class LifecycleThreadSafetyTests(unittest.TestCase):
             )
             self.assertIn("xSemaphoreGive(_mutex);", body, name)
 
-    def test_new_calibration_uses_synchronized_calibration_factor_read(self):
+    def test_new_calibration_samples_and_applies_factor_under_one_lock(self):
         body = normalized(method_body("getNewCalibration"))
 
-        self.assertIn("float calFactor = getCalFactor();", body)
-        self.assertIn("if (known_mass <= 0.0f || !isfinite(known_mass)) return calFactor;", body)
-        self.assertIn("if (fabsf(currentValue) < ADS1232_MIN_CALIBRATION_VALUE) return calFactor;", body)
-        self.assertIn("float newCalFactor = (currentValue * calFactor) / known_mass;", body)
-        self.assertIn("if (!isfinite(newCalFactor) || fabsf(newCalFactor) < ADS1232_MIN_CALIBRATION_VALUE) return calFactor;", body)
-        self.assertNotIn("newCalFactor <= 0.0f", body)
-        self.assertNotIn("_calFactor", body)
+        lock = body.index("xSemaphoreTake(_mutex")
+        read = body.index("_filteredAverageLocked() - _tareOffset")
+        apply = body.index("_applyCalFactor(counts / known_mass)")
+        result = body.index("result = _calFactor;")
+        unlock = body.index("xSemaphoreGive(_mutex)")
+        self.assertTrue(lock < read < apply < result < unlock)
 
     def test_update_buffer_copies_debug_callback_before_invoking(self):
         body = normalized(method_body("_updateBuffer"))
 
-        self.assertIn("DebugCallback callback = nullptr;", body)
-        self.assertIn("callback = _debugCallback;", body)
-        self.assertIn("if (callback != nullptr)", body)
-        self.assertIn("callback(info);", body)
+        self.assertIn("DebugCallback callback = _debugEnabled ? _debugCallback : nullptr;", body)
+        unlock = body.rindex("xSemaphoreGive(_mutex);")
+        self.assertLess(body.index("info = _captureDebugInfoLocked();"), unlock)
+        self.assertLess(unlock, body.index("if (callback != nullptr) callback(info);"))
         self.assertNotIn("_debugCallback(info);", body)
 
 
@@ -123,7 +123,8 @@ class LifecycleThreadSafetyTests(unittest.TestCase):
 
         self.assertIn("void tareFresh();", header)
         self.assertIn("void tareFreshNoDelay();", header)
-        self.assertIn("if (_validSamples > 0) { _tareOffset = _filteredAverageLocked(); _tareComplete = true; }", tare_body)
+        self.assertIn("_tryTare(true);", tare_body)
+        self.assertNotIn("_resetSampleStateLocked", method_body("_tryTare"))
         self.assertNotIn("_resetSampleStateLocked(false);", tare_body)
 
 
