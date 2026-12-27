@@ -66,20 +66,23 @@ class DefaultStartupTests(unittest.TestCase):
         )
 
     def test_tare_no_delay_only_completes_with_samples(self):
-        body = normalized(method_body("tareNoDelay"))
-
-        self.assertEqual(1, body.count("_tareComplete = true;"))
-        self.assertIn("if (_validSamples > 0) { _tareOffset = _filteredAverageLocked(); _tareComplete = true; }", body)
+        body = normalized(method_body("_tryTare"))
+        self.assertIn("_tryTare(true);", method_body("tareNoDelay"))
+        self.assertIn("while (!_tryTare(false))", method_body("tare"))
+        self.assertIn("const bool ready = _validSamples > 0 && !_signalStaleLocked();", body)
+        self.assertIn("_tareComplete = ready && notify;", body)
+        self.assertIn("if (ready) { _tareOffset = _filteredAverageLocked();", body)
 
 
     def test_tare_fresh_no_delay_collects_fresh_samples_before_completion(self):
-        body = normalized(method_body("tareFreshNoDelay"))
+        body = normalized(method_body("_startFreshTare"))
         update_body = normalized(method_body("_updateBuffer"))
         commit_body = normalized(method_body("_commitFreshTareIfReadyLocked"))
 
+        self.assertIn("_startFreshTare();", method_body("tareFreshNoDelay"))
         self.assertIn("_resetSampleStateLocked(false);", body)
         self.assertIn("_tareFreshPending = true;", body)
-        self.assertIn("_tareFreshSamplesNeeded = _samplesInUse > 0 ? _samplesInUse : 1;", body)
+        self.assertIn("_validSamples < _samplesInUse", commit_body)
         self.assertNotIn("_tareComplete = true;", body)
         self.assertIn("_commitFreshTareIfReadyLocked();", update_body)
         self.assertIn("_tareOffset = _filteredAverageLocked();", commit_body)
@@ -92,22 +95,28 @@ class DefaultStartupTests(unittest.TestCase):
         self.assertIn("float _filteredAverageLocked();", header)
         self.assertIn("if (_ignHigh && _validSamples > 2)", helper_body)
         self.assertIn("if (_ignLow && _validSamples > 2)", helper_body)
-        self.assertIn("result = _filteredAverageLocked() - _tareOffset;", normalized(method_body("getData")))
-        self.assertIn("_tareOffset = _filteredAverageLocked();", normalized(method_body("tareNoDelay")))
+        for getter in ("getData", "getReading"):
+            self.assertIn("_weightLocked()", method_body(getter))
+        self.assertIn("(_filteredAverageLocked() - _tareOffset) * _calFactorRecip", method_body("_weightLocked"))
+        self.assertIn("_tareOffset = _filteredAverageLocked();", normalized(method_body("_tryTare")))
         self.assertIn("_tareOffset = _filteredAverageLocked();", normalized(method_body("_commitFreshTareIfReadyLocked")))
         self.assertIn("info.smoothedValue = (long)_filteredAverageLocked();", normalized(method_body("_captureDebugInfoLocked")))
 
     def test_tare_fresh_timeout_marks_signal_timeout(self):
         body = normalized(method_body("tareFresh"))
 
-        self.assertIn("unsigned long timeoutMs = _refreshTimeoutForCount(getSamplesInUse());", body)
+        self.assertIn("const int count = _startFreshTare();", body)
+        self.assertIn("unsigned long timeoutMs = _refreshTimeoutForCount(count);", body)
         self.assertIn("if (!_taskRunning) { update(); }", body)
-        self.assertIn("_signalTimeoutFlag = true;", body)
+        self.assertIn("_markTimeout(true);", body)
+        self.assertIn("_tareFreshPending = false;", method_body("_markTimeout"))
 
     def test_tare_timeout_marks_signal_timeout(self):
         body = method_body("tare")
 
-        self.assertIn("_signalTimeoutFlag = true;", body)
+        self.assertIn("millis() - startedAt >= 2000", body)
+        self.assertIn("_markTimeout(false);", body)
+        self.assertIn("_signalTimeoutFlag = true;", method_body("_markTimeout"))
 
     def test_begin_task_clamps_interval_and_handles_creation_failure(self):
         body = normalized(method_body("beginTask"))
@@ -125,14 +134,12 @@ class DefaultStartupTests(unittest.TestCase):
         self.assertIn("vSemaphoreDelete(_taskStopped);", body)
 
     def test_polling_update_maintains_signal_timeout(self):
-        body = method_body("update")
-
-        self.assertIn("_lastDoutLowMillis = millis();", body)
+        body = method_body("_updateBuffer")
+        self.assertIn("_lastSignalMillis = _lastConversionTimestamp;", body)
         self.assertIn("_signalTimeoutFlag = false;", body)
-        self.assertRegex(
-            body,
-            r"if \(millis\(\) - _lastDoutLowMillis > _signalTimeoutMs\) \{[^}]*_signalTimeoutFlag = true;",
-        )
+        self.assertIn("_signalTimeoutFlag = _signalStaleLocked();", method_body("_readADCRaw"))
+        self.assertIn("millis() - _lastSignalMillis > _signalTimeoutMs", method_body("_signalStaleLocked"))
+        self.assertIn("result = _signalTimeoutFlag;", method_body("getSignalTimeoutFlag"))
 
 
 if __name__ == "__main__":

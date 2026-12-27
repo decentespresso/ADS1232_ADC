@@ -65,15 +65,15 @@ void setup() {
 }
 
 void loop() {
-    float weight = scale.getData();   // Thread-safe, returns smoothed value
-    Serial.printf("Weight: %.2f g\n", weight);
+    float weight = scale.getData();
+    if (isfinite(weight)) Serial.printf("Weight: %.2f g\n", weight);
     delay(200);
 }
 ```
 
 ### Polling Mode
 
-For simpler setups without FreeRTOS tasks:
+Use polling for OpenScale. Do not start a background sampling task as well.
 
 ```cpp
 #include <ADS1232_ADC.h>
@@ -89,8 +89,9 @@ void setup() {
 }
 
 void loop() {
-    if (scale.update()) {             // Returns 1 when new data was read
-        float weight = scale.getData();
+    float weight;
+    ADS1232DebugInfo info;
+    if (scale.update() && scale.getReading(weight, info)) {
         Serial.printf("Weight: %.2f g\n", weight);
     }
 }
@@ -117,23 +118,28 @@ void setup() {
 void loop() {
     float w1 = scale1.getData();
     float w2 = scale2.getData();
-    Serial.printf("Scale 1: %.2f g  Scale 2: %.2f g\n", w1, w2);
+    if (isfinite(w1) && isfinite(w2)) {
+        Serial.printf("Scale 1: %.2f g  Scale 2: %.2f g\n", w1, w2);
+    }
     delay(200);
 }
 ```
 
 ## Calibration
 
-1. Start with no load on the scale, call `tare()`
-2. Place a known mass on the scale
+1. Start with no load on the scale and collect a fresh tare
+2. Place a known mass on the scale and wait for it to settle
 3. Call `getNewCalibration(known_mass)` — returns and applies the new factor
 4. Store the calibration factor (e.g. in NVS/EEPROM) and restore with `setCalFactor()` on boot
 
 ```cpp
-// During calibration:
-scale.tare();
-// ... place known weight ...
+// During calibration in polling mode:
+scale.tareFresh();
+if (scale.getSignalTimeoutFlag()) return;
+// ... place known weight and allow it to settle ...
+if (!scale.refreshDataSet()) return;
 float cal = scale.getNewCalibration(100.0);  // 100g reference weight
+if (!isfinite(cal)) return;
 Serial.printf("Calibration factor: %.2f\n", cal);
 
 // On subsequent boots:
@@ -167,21 +173,29 @@ ADS1232_ADC(uint8_t dout, uint8_t sck, uint8_t pdwn,
 
 | Method | Description |
 |--------|-------------|
-| `getData()` | Returns smoothed, calibrated weight value |
-| `tare()` | Blocking tare (up to 2s timeout) |
-| `tareNoDelay()` | Non-blocking tare (captures current average as offset) |
-| `getTareStatus()` | Check if tare is complete |
+| `getData()` | Smoothed, calibrated weight. Returns zero for a clean, empty buffer and NaN on a signal, range or lock failure. |
+| `getReading(float& weight, ADS1232DebugInfo& info)` | Read weight and diagnostics under one lock. Returns false and NaN for the weight if no usable sample is available. |
+| `tare()` | Capture the current average or wait up to 2 seconds for a usable sample. |
+| `tareNoDelay()` | Capture the available average immediately, only if still fresh. |
+| `tareFresh()` / `tareFreshNoDelay()` | Start a new window and tare only after a complete set of fresh samples. The nonblocking version requires continued sampling. |
+| `getTareStatus()` | Consume a completed nonblocking tare once. |
 | `setCalFactor(float cal)` | Set calibration factor |
 | `getCalFactor()` | Get current calibration factor |
-| `getNewCalibration(float known_mass)` | Calculate and apply new calibration factor |
+| `getNewCalibration(float known_mass)` | Calculate and apply a factor under one lock. Returns the unchanged factor on invalid input or stale data, and NaN on lock failure. |
 
 ### Sampling Control
 
 | Method | Description |
 |--------|-------------|
 | `setSamplesInUse(int samples)` | Change averaging window (resets buffer) |
-| `update()` | Manual poll (no-op when background task running) |
-| `refreshDataSet()` | Fill buffer with fresh readings (blocking, no-op when task running) |
+| `update()` | Poll once: 0 = no usable frame, 1 = sample committed, 2 = clipped frame (diagnostic only). No-op while the background task runs. |
+| `refreshDataSet()` | Block for one full fresh window. Returns false on an invalid frame, lock failure, timeout, or while the background task runs. |
+
+Clock 25 must return DOUT high. A failed handshake sets `frameError`; a saturated code sets `dataOutOfRange` and remains visible in `rawValue`. Clipping returns a nonzero event so existing fault handlers can respond immediately. Check `update() == 1` or use `getReading()` before using a weight. A genuine zero code is valid.
+
+Neither fault advances the conversion sequence or completes a tare. Both restart the averaging window, as does a gap longer than the signal timeout. The previous tare offset and calibration are retained. For a full window, check `validSamples == samplesInUse` on a successful reading. The blocking refresh budget allows for 10 SPS and startup time, independently of polling jitter.
+
+An intentional pause in polling does not by itself report an ADC fault. The last sample remains in `getDebugInfo()` for OpenScale's wake-on-weight baseline. Weight reads and tare reject stale samples even during a pause. A failed poll after the timeout sets `signalTimeout`; a new valid conversion clears it.
 
 ### Hardware Control
 
@@ -203,7 +217,7 @@ ADS1232_ADC(uint8_t dout, uint8_t sck, uint8_t pdwn,
 | `getDebugEnabled()` | Return whether callback delivery is enabled |
 | `getDebugInfo()` | Snapshot of current internal state |
 | `setSignalTimeoutMs(uint32_t)` | Override DOUT timeout (default 300ms) |
-| `getSignalTimeoutFlag()` | True if DOUT inactive longer than timeout |
+| `getSignalTimeoutFlag()` | True when sampling or a blocking operation timed out, or the state lock was unavailable. |
 | `getConversionTime()` | Latest interval between successful samples in ms |
 | `getSPS()` | Sample rate calculated from the latest sample interval |
 | `getSettlingTime()` | Estimated settling time = conversionTime × samplesInUse |
@@ -211,6 +225,10 @@ ADS1232_ADC(uint8_t dout, uint8_t sck, uint8_t pdwn,
 | `setTareOffset(long)` | Set raw tare offset directly |
 
 **Debug callback notes:** After a callback is registered and debugging is enabled, it runs synchronously after each successful read. With `update()` or `refreshDataSet()`, it runs in the calling task; with background sampling, it runs in the FreeRTOS sampling task. The state mutex is released before invocation, so calling `getData()` is safe, but the ADC I/O transaction remains locked until the callback returns. Do not call `powerDown()`, `powerUp()`, or `setChannelInUse()` from the callback. Keep the callback short because it delays the caller or the next background sample. See `ADS1232DebugInfo` in the header for available fields.
+
+## Host tests
+
+Run `python -m unittest discover -s tests` from the repository root with a C++11 compiler (`g++` or `CXX`). The host tests exercise the driver against simulated GPIO, time and mutex failures. Use `examples/verify_pulse_count` with a logic analyzer to verify physical signals.
 
 ## License
 

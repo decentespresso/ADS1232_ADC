@@ -50,21 +50,22 @@ class NumericSafetyTests(unittest.TestCase):
         self.assertEqual(1, source.count("int64_t sum = 0;"))
 
     def test_unsafe_calibration_factors_are_rejected_without_rejecting_sign(self):
-        set_cal_body = normalized(method_body("setCalFactor"))
+        set_cal_body = normalized(method_body("_applyCalFactor"))
         new_cal_body = normalized(method_body("getNewCalibration"))
 
-        self.assertIn("if (!isfinite(cal) || fabsf(cal) < ADS1232_MIN_CALIBRATION_VALUE) { return; }", set_cal_body)
+        self.assertIn("_applyCalFactor(cal);", method_body("setCalFactor"))
+        self.assertIn("if (!isfinite(cal) || fabsf(cal) < ADS1232_MIN_CALIBRATION_VALUE) return;", set_cal_body)
         self.assertNotIn("cal <= 0.0f", set_cal_body)
-        self.assertIn("if (known_mass <= 0.0f || !isfinite(known_mass)) return calFactor;", new_cal_body)
-        self.assertIn("if (fabsf(currentValue) < ADS1232_MIN_CALIBRATION_VALUE) return calFactor;", new_cal_body)
-        self.assertIn("if (!isfinite(newCalFactor) || fabsf(newCalFactor) < ADS1232_MIN_CALIBRATION_VALUE) return calFactor;", new_cal_body)
-        self.assertNotIn("newCalFactor <= 0.0f", new_cal_body)
+        self.assertIn("isfinite(known_mass) && known_mass > 0.0f", new_cal_body)
+        self.assertIn("fabsf(counts * _calFactorRecip) >= ADS1232_MIN_CALIBRATION_VALUE", new_cal_body)
+        self.assertIn("_applyCalFactor(counts / known_mass);", new_cal_body)
 
     def test_debug_snapshots_are_zero_initialized(self):
         source = SOURCE.read_text(encoding="utf-8")
 
         self.assertNotIn("ADS1232DebugInfo info;", source)
-        self.assertEqual(2, source.count("ADS1232DebugInfo info = {};"))
+        for name in ("getDebugInfo", "_captureDebugInfoLocked", "_updateBuffer"):
+            self.assertIn("ADS1232DebugInfo info = {};", method_body(name))
 
 
 if __name__ == "__main__":

@@ -47,14 +47,20 @@ void setup() {
 
 #if USE_MONITOR_PIN
     pulseCount = 0;
-    scale.update();
+#endif
+    if (scale.update() != 1) {
+        const auto info = scale.getDebugInfo();
+        Serial.printf("ADS1232 read failed: frame error=%d clipped=%d\n",
+                      info.frameError, info.dataOutOfRange);
+        return;
+    }
+#if USE_MONITOR_PIN
     Serial.printf("Expected pulses: %u, measured: %lu, result: %s\n",
                   EXPECTED_PULSES,
                   (unsigned long)pulseCount,
                   pulseCount == EXPECTED_PULSES ? "OK" : "FAIL");
 #else
-    scale.update();
-    Serial.printf("ADS1232 read complete; library pulse count: %u\n", EXPECTED_PULSES);
+    Serial.printf("ADS1232 read complete; expected pulses: %u (not measured)\n", EXPECTED_PULSES);
 #endif
 }
 

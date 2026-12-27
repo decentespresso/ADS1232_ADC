@@ -28,7 +28,7 @@ struct ADS1232DebugInfo {
     unsigned long timestamp;        // millis() when debug info was captured
     uint32_t conversionSequence;
     unsigned long lastConversionTimestamp;
-    long rawValue;                  // Latest signed 24-bit value read (after reverse)
+    long rawValue;                  // Last complete frame (after reverse), including clipping
     long smoothedValue;             // Smoothed value after filtering
     long tareOffset;                // Current tare offset
     float conversionTimeMs;         // Latest interval between successful samples
@@ -36,8 +36,9 @@ struct ADS1232DebugInfo {
     int readIndex;                  // Current buffer index
     int samplesInUse;               // Number of samples being averaged
     int validSamples;               // Number of real ADC readings in buffer
-    bool dataOutOfRange;            // If data exceeded valid 24-bit range
-    bool signalTimeout;             // If DOUT signal timed out
+    bool dataOutOfRange;            // Positive or negative full-scale code
+    bool signalTimeout;             // Timeout observed while sampling or refreshing
+    bool frameError;                // DOUT did not return high after clock 25
 };
 
 // When enabled, runs synchronously after each successful read in the reading context.
@@ -63,7 +64,8 @@ public:
     void setGain(uint8_t gain = 128);
     void setCalFactor(float cal);                   // Set new calibration factor
     float getCalFactor();                           // Get current calibration factor
-    float getData();                                // Thread-safe: returns smoothed weight
+    float getData();                                // Smoothed weight; NaN on read failure
+    bool getReading(float& weight, ADS1232DebugInfo& info); // One synchronized snapshot
     void tare();                                    // Blocking tare
     void tareNoDelay();                             // Non-blocking tare
     void tareFresh();                               // Blocking tare using fresh samples
@@ -73,9 +75,9 @@ public:
     // Sampling control
     void setSamplesInUse(int samples);              // Set averaging window (1 = fast, MAX_SAMPLES = smooth)
     int getSamplesInUse();                          // Get current samples in use
-    uint8_t update();                              // Manual update (polling mode, no-op when task running)
+    uint8_t update();                              // 0: no frame, 1: sample, 2: clipped (diagnostic only)
     bool refreshDataSet();                          // Fill dataset with new conversions (blocking, no-op when task running)
-    float getNewCalibration(float known_mass);      // Calculate new calibration factor
+    float getNewCalibration(float known_mass);      // Applied factor; NaN on lock failure
 
     // Hardware control
     void powerDown();
@@ -90,7 +92,7 @@ public:
     bool getDebugEnabled();                         // Check if callback delivery is enabled
     ADS1232DebugInfo getDebugInfo();                // Snapshot of current state
     void setSignalTimeoutMs(uint32_t ms);           // Override DOUT timeout (default 300ms)
-    bool getSignalTimeoutFlag();                    // True if DOUT inactive > timeout
+    bool getSignalTimeoutFlag();                    // Timeout observed while polling or blocking
 
     // Conversion timing diagnostics
     float getConversionTime();                      // Latest sample interval in ms
@@ -119,6 +121,7 @@ private:
     TaskHandle_t _taskHandle = NULL;
     SemaphoreHandle_t _mutex = NULL;
     SemaphoreHandle_t _ioMutex = NULL;
+    bool _powered = false;                          // Guarded by _ioMutex
     SemaphoreHandle_t _taskStopped = NULL;
     volatile bool _taskRunning = false;  // Flag to signal task to stop
 
@@ -126,37 +129,48 @@ private:
     float _calFactor = 1.0;
     float _calFactorRecip = 1.0;
     float _tareOffset = 0;
-    volatile bool _tareComplete = false;            // One-shot flag: true after tare, cleared on read
+    bool _tareComplete = false;                     // One-shot flag: true after tare, cleared on read
     bool _tareFreshPending = false;
-    int _tareFreshSamplesNeeded = 0;
     long _dataBuffer[ADS1232_BUFFER_SIZE];
     int _bufferIdx = 0;
     int _samplesInUse = 0;
     int _validSamples = 0;                          // Number of real ADC readings in buffer
+    float _average = 0.0f;
+    bool _averageDirty = false;
 
     // Debug & diagnostics
     DebugCallback _debugCallback = nullptr;
     bool _debugEnabled = false;
-    volatile long _lastRawValue = 0;
+    long _lastRawValue = 0;
     uint32_t _conversionSequence = 0;
     unsigned long _lastConversionTimestamp = 0;
-    volatile unsigned long _conversionTimeMicros = 0;  // interval between successive conversions (true sample period)
-    volatile unsigned long _lastConvMicros = 0;        // micros() of previous conversion; 0 = no prior sample
-    volatile unsigned long _lastDoutLowMillis = 0;
-    volatile bool _signalTimeoutFlag = false;
+    unsigned long _conversionTimeMicros = 0;
+    unsigned long _lastConvMicros = 0;
+    unsigned long _lastSignalMillis = 0;
+    bool _signalTimeoutFlag = false;
     bool _lastDataOutOfRange = false;
+    bool _frameError = false;
     uint32_t _signalTimeoutMs = DEFAULT_SIGNAL_TIMEOUT_MS;
     bool _reverseVal = false;
 
     // Internal processing
+    enum class ReadResult { Pending, Partial, Full, Clipped, Failed };
     bool _ensureMutex();
     void _samplingTask(void* pvParameters);         // The FreeRTOS task function
-    bool _readADCRaw();                             // The bit-banging ADC reader
+    ReadResult _readADCRaw();
+    ReadResult _updateBuffer(long newValue, bool dataOutOfRange, bool frameError);
+    void _clearWindowLocked();
     void _resetSampleStateLocked(bool resetTareOffset);
+    void _restartSignalLocked();
+    bool _signalStaleLocked();
+    void _markTimeout(bool cancelFreshTare);
     float _filteredAverageLocked();
+    float _weightLocked();
+    void _applyCalFactor(float cal);
+    bool _tryTare(bool notify);
+    int _startFreshTare();
     void _commitFreshTareIfReadyLocked();
     unsigned long _refreshTimeoutForCount(int targetCount);
-    void _updateBuffer(long newValue, bool dataOutOfRange);              // Updates the running sum and buffer
     ADS1232DebugInfo _captureDebugInfoLocked();     // Snapshot under mutex
 };
 
